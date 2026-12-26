@@ -63,6 +63,7 @@ import com.rotationcontrol.app.core.AppConfig
 import com.rotationcontrol.app.core.RotationMode
 import com.rotationcontrol.app.data.RotationController
 import com.rotationcontrol.app.data.UpdateChecker
+import com.rotationcontrol.app.data.UpdateException
 import com.rotationcontrol.app.service.RotationAccessibilityService
 import com.rotationcontrol.app.service.RotationService
 import com.rotationcontrol.app.ui.components.ArrowBackGlyph
@@ -224,21 +225,39 @@ fun RotationApp(
         }
     }
 
+    /** 403 等无法通过 API 检查时的备用入口：用系统浏览器打开 GitHub Releases 页面。 */
+    fun openReleasesInBrowser() {
+        val url = AppConfig.releasesPageUrl()
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Throwable) {
+            Toast.makeText(context, "无法打开浏览器，请手动访问 $url", Toast.LENGTH_LONG).show()
+        }
+    }
+
     fun runUpdateCheck(manual: Boolean) {
         val cur = updateDialog
         if (cur is UpdateDialogState.Checking || cur is UpdateDialogState.Downloading) return
         if (manual) updateDialog = UpdateDialogState.Checking
         scope.launch {
-            val result = UpdateChecker.fetchLatest()
+            val result = UpdateChecker.fetchLatest(context)
+            // 成功或失败都记录本次尝试，静默检查据此退避，避免反复请求触发限流
+            AppState.markUpdateChecked()
             result.onSuccess { info ->
-                AppState.markUpdateChecked()
+                AppState.markUpdateSucceeded()
                 if (info != null && UpdateChecker.isNewer(info.version, BuildConfig.VERSION_NAME)) {
                     updateDialog = UpdateDialogState.Available(info, BuildConfig.VERSION_NAME)
                 } else if (manual) {
                     updateDialog = UpdateDialogState.UpToDate(BuildConfig.VERSION_NAME)
                 }
             }.onFailure { err ->
-                if (manual) updateDialog = UpdateDialogState.Error(err.message ?: "检查更新失败")
+                if (manual) {
+                    val openBrowser = (err as? UpdateException)?.openBrowser == true
+                    updateDialog = UpdateDialogState.Error(
+                        err.message ?: "检查更新失败",
+                        showOpenReleases = openBrowser,
+                    )
+                }
             }
         }
     }
@@ -246,7 +265,10 @@ fun RotationApp(
     fun startDownload(info: com.rotationcontrol.app.data.ReleaseInfo) {
         val url = info.apkUrl
         if (url.isNullOrBlank()) {
-            updateDialog = UpdateDialogState.Error("该版本未附带 APK 安装包，请前往 GitHub Releases 页面手动下载。")
+            updateDialog = UpdateDialogState.Error(
+                "该版本未附带 APK 安装包，请前往 GitHub Releases 页面手动下载。",
+                showOpenReleases = true,
+            )
             return
         }
         if (!RotationController.canInstallPackages(context)) {
@@ -276,23 +298,30 @@ fun RotationApp(
                     updateDialog = UpdateDialogState.Error("无法打开安装界面：${e.message ?: "未知错误"}")
                 }
             }.onFailure { err ->
-                updateDialog = UpdateDialogState.Error(err.message ?: "下载更新包失败")
+                updateDialog = UpdateDialogState.Error(
+                    err.message ?: "下载更新包失败",
+                    showOpenReleases = (err as? UpdateException)?.openBrowser == true,
+                )
             }
         }
     }
 
-    // 启动时静默检查更新（每 12 小时最多一次）
+    // 启动时静默检查更新：成功后 12 小时内不重复；失败后至少退避 2 小时；403 限流期内不请求
     LaunchedEffect(Unit) {
-        val elapsed = System.currentTimeMillis() - AppState.lastUpdateCheck()
-        if (elapsed >= AppConfig.UPDATE_CHECK_INTERVAL_HOURS * 3600_000L) {
-            val result = UpdateChecker.fetchLatest()
+        val now = System.currentTimeMillis()
+        val dueBySuccess = now - AppState.lastUpdateSuccess() >= AppConfig.UPDATE_CHECK_INTERVAL_HOURS * 3600_000L
+        val failedRecently = now - AppState.lastUpdateCheck() < AppConfig.UPDATE_RETRY_INTERVAL_HOURS * 3600_000L
+        val rateLimited = now < AppState.updateRateLimitedUntil()
+        if (dueBySuccess && !failedRecently && !rateLimited) {
+            val result = UpdateChecker.fetchLatest(context)
+            AppState.markUpdateChecked()
             result.onSuccess { info ->
-                AppState.markUpdateChecked()
+                AppState.markUpdateSucceeded()
                 if (info != null && UpdateChecker.isNewer(info.version, BuildConfig.VERSION_NAME) && updateDialog == null) {
                     updateDialog = UpdateDialogState.Available(info, BuildConfig.VERSION_NAME)
                 }
             }
-            // 失败静默，不打扰
+            // 失败静默，不打扰；退避由 markUpdateChecked + updateRateLimitUntil 控制
         }
     }
 
@@ -497,6 +526,10 @@ fun RotationApp(
                     updateDialog = null
                     runUpdateCheck(true)
                 },
+                onOpenReleases = {
+                    updateDialog = null
+                    openReleasesInBrowser()
+                },
             )
         }
     }
@@ -688,7 +721,7 @@ private val PRIVACY_TEXT = """
 
 1. 不收集、不上传、不分享任何数据。
 2. 方向策略、按应用规则、外观配色等所有配置仅保存在本机，卸载即清除。
-3. 网络仅用于「检查更新」：访问 GitHub Releases API 获取版本信息并下载安装包，不会发送任何设备或使用数据。
+3. 网络仅用于「检查更新」：访问 GitHub Releases API 获取版本信息并下载安装包，不会发送任何使用数据。若你主动填写 GitHub Token，它只保存在本机，且仅随 GitHub API（api.github.com）请求发送，下载 APK 时不会附带。
 4. 无障碍服务仅用于识别当前前台应用的包名，以便应用你为其设置的方向策略；不会读取屏幕内容、文本或输入。
 5. 修改系统设置权限仅用于更改屏幕方向与自动旋转状态。
 6. 安装未知应用权限仅在下载更新包后拉起系统安装界面时使用。

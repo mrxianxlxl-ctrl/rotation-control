@@ -1,6 +1,7 @@
 package com.rotationcontrol.app.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,16 +35,21 @@ sealed interface UpdateDialogState {
     data class UpToDate(val current: String) : UpdateDialogState
     data class Available(val info: ReleaseInfo, val current: String) : UpdateDialogState
     data class Downloading(val info: ReleaseInfo, val progress: Float) : UpdateDialogState
-    data class Error(val message: String) : UpdateDialogState
+
+    /**
+     * @param showOpenReleases 是否显示「在浏览器中打开 Releases 页面」备用按钮（403 限流 / Token 无效 / 下载失败等）
+     */
+    data class Error(val message: String, val showOpenReleases: Boolean = false) : UpdateDialogState
 }
 
-/** 更新弹窗宿主：检查中 / 已是最新 / 发现新版本 / 下载中 / 失败。 */
+/** 更新弹窗宿主：检查中 / 已是最新 / 发现新版本 / 下载中 / 失败（含浏览器备用入口）。 */
 @Composable
 fun UpdateDialogHost(
     state: UpdateDialogState,
     onDismiss: () -> Unit,
     onDownload: (ReleaseInfo) -> Unit,
     onRetry: () -> Unit,
+    onOpenReleases: () -> Unit = {},
 ) {
     val p = LocalPalette.current
     when (state) {
@@ -208,14 +214,43 @@ fun UpdateDialogHost(
                 onDismissRequest = onDismiss,
                 containerColor = p.card,
                 shape = RoundedCornerShape(24.dp),
-                title = { Text("更新失败", color = p.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
+                title = { Text("检查更新失败", color = p.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
                 text = {
-                    Text(
-                        text = state.message,
-                        color = p.fg.copy(alpha = 0.85f),
-                        fontSize = 14.sp,
-                        lineHeight = 21.sp,
-                    )
+                    Column {
+                        Text(
+                            text = state.message,
+                            color = p.fg.copy(alpha = 0.85f),
+                            fontSize = 14.sp,
+                            lineHeight = 21.sp,
+                        )
+                        if (state.showOpenReleases) {
+                            Spacer(Modifier.height(14.dp))
+                            // 备用入口：直接用系统浏览器打开 GitHub Releases 页面下载
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(p.softBase)
+                                    .clickable(onClick = onOpenReleases)
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "在浏览器中打开 Releases 页面",
+                                    color = p.base,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "↗",
+                                    color = p.base,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    }
                 },
                 confirmButton = {
                     TextButton(onClick = onRetry) {

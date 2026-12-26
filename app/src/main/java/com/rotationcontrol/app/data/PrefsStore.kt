@@ -174,6 +174,26 @@ class PrefsStore(context: Context) {
     fun loadLastUpdateCheck(): Long = prefs.getLong(K_LAST_UPDATE_CHECK, 0L)
     fun saveLastUpdateCheck(t: Long) = prefs.edit().putLong(K_LAST_UPDATE_CHECK, t).apply()
 
+    /** 上次成功检查更新的时间；-1 表示尚未记录。 */
+    fun loadUpdateLastSuccess(): Long = prefs.getLong(K_UPDATE_LAST_SUCCESS, -1L)
+    fun saveUpdateLastSuccess(t: Long) = prefs.edit().putLong(K_UPDATE_LAST_SUCCESS, t).apply()
+
+    /** 最近一次 Release JSON 的 ETag（用于 If-None-Match 条件请求，304 不消耗配额）。 */
+    fun loadUpdateEtag(): String = prefs.getString(K_UPDATE_ETAG, "") ?: ""
+    fun saveUpdateEtag(v: String) = prefs.edit().putString(K_UPDATE_ETAG, v).apply()
+
+    /** 最近一次 Release JSON 原文缓存（304 时直接复用）。 */
+    fun loadUpdateCacheJson(): String = prefs.getString(K_UPDATE_CACHE_JSON, "") ?: ""
+    fun saveUpdateCacheJson(v: String) = prefs.edit().putString(K_UPDATE_CACHE_JSON, v).apply()
+
+    /** 因 403/429 限流进入退避的截止时间（毫秒时间戳，0 表示无）。 */
+    fun loadUpdateRateLimitUntil(): Long = prefs.getLong(K_UPDATE_RATE_LIMIT_UNTIL, 0L)
+    fun saveUpdateRateLimitUntil(v: Long) = prefs.edit().putLong(K_UPDATE_RATE_LIMIT_UNTIL, v).apply()
+
+    /** 用户可选填的 GitHub Token（仅保存在本机，用于更新检查请求鉴权）。 */
+    fun loadGithubToken(): String = prefs.getString(K_GITHUB_TOKEN, "") ?: ""
+    fun saveGithubToken(v: String) = prefs.edit().putString(K_GITHUB_TOKEN, v).apply()
+
     /** 用于调试：把当前所有规则导出为 JSON 字符串（未使用时可忽略）。 */
     fun dumpRulesJson(): String {
         val obj = JSONObject()
@@ -204,6 +224,11 @@ class PrefsStore(context: Context) {
         private const val K_DIAG_FLAT = "diag_flat"
         private const val K_DIAG_BUFFER = "diag_buffer"
         private const val K_LAST_UPDATE_CHECK = "last_update_check"
+        private const val K_UPDATE_LAST_SUCCESS = "update_last_success"
+        private const val K_UPDATE_ETAG = "update_etag"
+        private const val K_UPDATE_CACHE_JSON = "update_cache_json"
+        private const val K_UPDATE_RATE_LIMIT_UNTIL = "update_rate_limit_until"
+        private const val K_GITHUB_TOKEN = "github_token"
 
         /** 默认主界面工具栏显示的方向。 */
         val DEFAULT_MAIN_BUTTONS: List<RotationMode> = listOf(

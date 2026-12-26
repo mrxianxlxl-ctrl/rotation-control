@@ -7,7 +7,7 @@
 | --- | --- |
 | 应用名 | 旋转控制 |
 | 包名 | `com.rotationcontrol.app` |
-| 版本 | `1.0.1`（versionCode `2`） |
+| 版本 | `1.0.2`（versionCode `3`） |
 | 最低系统 | Android 8.0（API 26） |
 | 目标 / 编译 SDK | API 37（Android 17） |
 | 仓库地址 | https://github.com/mrxianxlxl-ctrl/rotation-control |
@@ -16,6 +16,17 @@
 ---
 
 ## 更新日志
+
+### v1.0.2（versionCode 3）
+
+1. **修复「检查更新」GitHub API 403 限流问题**：
+   - 所有 GitHub API 请求携带规范 `User-Agent`：`RotationControl/1.0.2 (Android <系统版本>; <厂商> <型号>)`（自动过滤非法 Header 字符）。
+   - **ETag 条件请求（`If-None-Match`）**：首次请求缓存响应 ETag 与 Release JSON，后续请求携带 ETag；内容未变化时 GitHub 返回 `304 Not Modified`，直接读取本地缓存且不消耗 API 配额。
+   - **静默检查退避与防重入**：启动静默检查保持每 12 小时最多成功一次；失败（含 403/网络异常）后至少退避 2 小时再静默重试，不再每次启动都重试导致持续触发限流；同时防止检查/下载并发重复执行。
+   - **403 / 429 限额退避**：收到 403 或 429 时读取 `Retry-After` 或 `X-RateLimit-Reset`（无有效头时默认退避 15 分钟），在退避期内不再发起静默请求。
+2. **403 友好提示与浏览器备用入口**：遇到 403 / 429 时弹窗显示恢复时间与处理建议（区分匿名限流、Token 受限、Token 无效 401），并提供 **「在浏览器中打开 Releases 页面」** 备用按钮，一键跳转浏览器下载；下载失败、未附带 APK 时同样提供浏览器入口。
+3. **可选 GitHub Token 支持（推荐）**：「设置 → 更新 → GitHub Token（可选）」支持输入并保存自己的 Personal Access Token（经典 Token 勾选 `public_repo` 即可，Fine-grained Token 勾选公开仓库读取权限即可）；配置后限额由匿名 **60 次/小时/IP** 提升到 **5000 次/小时**。Token 仅保存在本机，只随 `api.github.com` 请求发送，下载 APK 时不携带。也支持代码常量 `AppConfig.GITHUB_TOKEN`（默认留空，优先级：设置页填写 > 代码常量 > 匿名）。
+4. **隐私政策同步更新**：说明可选 GitHub Token 的本地存储与仅向 `api.github.com` 发送规则。
 
 ### v1.0.1（versionCode 2）
 
@@ -39,7 +50,7 @@
 ## 一、功能总览
 
 ### 1. 主界面（首页）
-- 顶部标题「旋转控制」，右侧紫色胶囊版本号（当前显示 `1.0.1`），右上角三点菜单。
+- 顶部标题「旋转控制」，右侧紫色胶囊版本号（当前显示 `1.0.2`），右上角三点菜单。
 - 一排圆形方向图标（默认 6 个：竖屏、横屏、反向竖屏、反向横屏、全自动、设置），当前选中项蓝色高亮。
 - 状态区：左侧暂停图标 + 「待机中 / 运行中」文字，右侧紫色圆角「开始 / 暂停」按钮。
 - 系统自动旋转未开启（且未在运行时）显示深色警告横幅：**「请启用系统的自动旋转设置。否则，可能无法旋转到反向等方向。」**
@@ -100,21 +111,32 @@
 - 通知隐私（开关）：常驻通知不显示当前方向。
 - 通知设置入口（跳转系统通知设置）。
 - 权限状态：修改系统设置 / 无障碍服务（点击前往设置）。
-- 应用信息、检查更新入口。
+- 更新分组：**GitHub Token（可选）**（查看设置状态、填写或清除 Token）与 **检查更新** 入口。
 
 ### 8. 右上角三点菜单
 开源许可、隐私政策、**给开发者发邮件**、分享此应用、**检查更新**。
 
 - 「给开发者发邮件」直接调用系统邮件客户端，收件人为 `AppConfig.DEVELOPER_EMAIL`（默认 `mebot@qq.com`）；
-  邮件主题自动生成：`旋转控制 <版本名> (versionCode <版本号>, Android <系统版本>)`，例如 `旋转控制 1.0.1 (versionCode 2, Android 15)`；正文为空。
+  邮件主题自动生成：`旋转控制 <版本名> (versionCode <版本号>, Android <系统版本>)`，例如 `旋转控制 1.0.2 (versionCode 3, Android 15)`；正文为空。
 - 未安装邮件客户端时会 Toast 提示收件地址。
 
-### 9. 版本更新（GitHub Releases）
+### 9. 版本更新（GitHub Releases，v1.0.2 增强防限流）
 - 常量 `AppConfig.GITHUB_REPO_URL` = `https://github.com/mrxianxlxl-ctrl/rotation-control`。
-- 启动时静默检查（每 12 小时最多一次，失败不打扰）+ 手动检查（菜单 / 设置页）。
+- 请求头：`User-Agent: RotationControl/<版本> (Android <系统>; <厂商> <型号>)`、`Accept: application/vnd.github+json`、`X-GitHub-Api-Version: 2022-11-28`；配置 Token 时额外带 `Authorization: Bearer <token>`（仅用于 `api.github.com`）。
+- 启动时静默检查（成功每 12 小时最多一次；失败后至少间隔 2 小时；403/429 退避期内不请求，失败不打扰）+ 手动检查（菜单 / 设置页）。
+- ETag 条件请求：内容未变返回 `304` 并复用本地缓存（不消耗配额）；若本地缓存损坏会自动清除 ETag 并提示重试。
 - 请求 `https://api.github.com/repos/<owner>/<repo>/releases/latest` 获取 `tag_name`、`body`、assets 中的 `.apk`。
+- 403 / 429 / 401 / 下载失败时显示友好原因与建议，并提供 **「在浏览器中打开 Releases 页面」** 按钮（跳转 `<仓库地址>/releases/latest`）以及「重新检查」「关闭」。
 - 有新版本时弹出对话框，展示新版本号与更新说明；点击「立即更新」后自动下载 APK 到缓存目录，并拉起系统安装界面（首次会引导开启「安装未知应用」权限）。
-- 若 Release 未附带 `.apk` 资源，也会尝试从更新说明正文中匹配 `.apk` 直链。
+- 若 Release 未附带 `.apk` 资源，也会尝试从更新说明正文中匹配 `.apk` 直链；都没有时提供浏览器手动下载入口。
+
+#### 关于 GitHub Token（解决共享 IP / 匿名 403 最彻底）
+- **为什么还会 403**：GitHub 对匿名请求按「公网出口 IP」限流（60 次/小时）。手机使用移动网络、校园网、公司网或代理时，大量用户共用一个出口 IP，额度可能早被别人用完，即使本机只请求一次也会收到 403。
+- **配置方式（三选一）**：
+  1. 推荐：App 内「设置 → GitHub Token（可选）」粘贴 Token 保存（可随时清除）；
+  2. 代码常量：`AppConfig.kt` 中的 `GITHUB_TOKEN = ""` 填入 Token 后重新编译（不要把真实 Token 提交到公开仓库）；
+  3. 不填 Token：匿名请求配合 ETag 与退避也能减少请求次数，遇到共享 IP 限流时点「在浏览器中打开 Releases 页面」下载即可。
+- **Token 权限**：经典 PAT 勾选 `public_repo` 即可；Fine-grained PAT 选择 `Public Repositories (read-only)` 即可，无需其他权限。
 
 ---
 
@@ -125,7 +147,7 @@
 1. 将 APK 传到手机（数据线 / 网盘 / 聊天工具均可）。
 2. 点击安装，系统提示「未知来源」时允许即可。
 3. 首次打开按引导授予权限（见下一节）。
-4. 从 v1.0.0 升级：同一签名可直接覆盖安装，数据保留。
+4. 从 v1.0.0 / v1.0.1 升级：同一签名可直接覆盖安装，数据保留（安装 v1.0.2 后，旧版 1.0.0 若遇到 403 可在浏览器下载 1.0.2 APK 覆盖安装，或先在 1.0.1 中填写 Token）。
 
 ---
 
@@ -155,9 +177,10 @@
 | 配置 | 位置 | 当前值 |
 | --- | --- | --- |
 | 开发者邮箱 | `app/src/main/java/com/rotationcontrol/app/core/AppConfig.kt` → `DEVELOPER_EMAIL` | `mebot@qq.com` |
-| 反馈邮件主题 | 同上 → `feedbackSubject()`（自动拼接版本名、versionCode、Android 版本） | `旋转控制 1.0.1 (versionCode 2, Android …)` |
+| 反馈邮件主题 | 同上 → `feedbackSubject()`（自动拼接版本名、versionCode、Android 版本） | `旋转控制 1.0.2 (versionCode 3, Android …)` |
 | GitHub 仓库地址 | 同上 → `GITHUB_REPO_URL` | `https://github.com/mrxianxlxl-ctrl/rotation-control` |
-| 版本号 | `app/build.gradle.kts` → `versionName` / `versionCode` | `1.0.1` / `2` |
+| GitHub Token（可选） | 同上 → `GITHUB_TOKEN`（或在 App「设置 → GitHub Token（可选）」中填写） | 默认空（不填走匿名 + ETag） |
+| 版本号 | `app/build.gradle.kts` → `versionName` / `versionCode` | `1.0.2` / `3` |
 
 > `GITHUB_REPO_URL` 支持 `https://github.com/owner/repo` 形式（末尾斜杠、`.git` 后缀均可）。
 
@@ -239,7 +262,7 @@ git push origin v1.0.2
 | `ROTATION_KEY_ALIAS` | 别名（默认 `rotation`） |
 | `ROTATION_KEY_PASSWORD` | 密钥口令（默认 `rotation2026`） |
 
-> 检查更新依赖 GitHub API，匿名请求有频率限制（60 次/小时/IP）。应用默认 12 小时内只静默检查一次，正常使用不会触发限制。
+> 检查更新依赖 GitHub API。匿名请求限额为 60 次/小时/公网 IP（共享网络下可能被其他用户耗尽）；应用 v1.0.2 已加入规范 User-Agent、ETag 304 缓存、失败/限流退避与浏览器备用入口，也可在「设置 → GitHub Token（可选）」中配置 Token 将限额提升至 5000 次/小时。
 
 ---
 
@@ -255,7 +278,7 @@ RotationControl/
 ├─ .github/workflows/release.yml           # 推送 tag 自动发版（可选）
 ├─ keystore/rotation.jks                   # 发布签名密钥（不入库，务必保留）
 └─ app/
-   ├─ build.gradle.kts                     # 包名、版本（1.0.1 / 2）、签名配置
+   ├─ build.gradle.kts                     # 包名、版本（1.0.2 / 3）、签名配置
    └─ src/main/
       ├─ AndroidManifest.xml               # 权限、服务、FileProvider 声明
       ├─ res/
@@ -268,7 +291,7 @@ RotationControl/
          ├─ MainActivity.kt                # 入口（Edge-To-Edge、通知权限、外部标签页跳转）
          ├─ AppState.kt                    # 表现层状态（单一数据源，读写 Prefs + 触发服务刷新）
          ├─ core/
-         │  ├─ AppConfig.kt                # 可修改常量：邮箱、仓库地址、feedbackSubject()
+         │  ├─ AppConfig.kt                # 可修改常量：邮箱、仓库地址、可选 GITHUB_TOKEN、feedbackSubject()
          │  └─ RotationMode.kt             # 14 种方向 + 设置 的枚举定义
          ├─ data/
          │  ├─ PrefsStore.kt               # SharedPreferences 持久化（主题、规则、通知展开状态等）
@@ -296,7 +319,8 @@ RotationControl/
 
 - 不收集、不上传、不分享任何数据；无广告、无统计、无崩溃上报 SDK。
 - 所有配置仅保存在本机 SharedPreferences，卸载即清除。
-- 网络访问仅发生在检查更新 / 下载安装包时，仅访问 `AppConfig.GITHUB_REPO_URL` 对应的 GitHub 仓库与 `api.github.com`。
+- 网络访问仅发生在检查更新 / 下载安装包时，仅访问 `AppConfig.GITHUB_REPO_URL` 对应的 GitHub 仓库、`api.github.com` 与 GitHub 附件下载域名。
+- 可选 GitHub Token 仅保存在本机 SharedPreferences，只随 `api.github.com` 的更新检查请求发送，下载 APK 时不携带；清除或卸载即删除。
 - 无障碍服务只读取 `TYPE_WINDOW_STATE_CHANGED` 事件中的包名，不读取窗口内容。
 
 ---
@@ -309,4 +333,4 @@ RotationControl/
 - 按应用策略依赖无障碍服务；部分系统在后台清理无障碍服务后需要重新开启。
 - 通知栏方向按钮依赖通知权限（Android 13+）；若关闭通知或受勿扰模式限制，按钮将不可见。
 - 通知栏展开态最多显示 8 个按钮（超出部分请精简「外观 → 方向按钮」或使用 App 内主界面）。
-- 全局检查更新使用匿名 GitHub API（60 次/小时/IP），正常使用足够。
+- 匿名 GitHub API 限额为 60 次/小时/公网出口 IP，移动网络或共享 Wi-Fi 下可能因他人消耗配额而返回 403；配置可选 GitHub Token 可彻底避免此类匿名限流，或使用弹窗内的「在浏览器中打开 Releases 页面」按钮下载。

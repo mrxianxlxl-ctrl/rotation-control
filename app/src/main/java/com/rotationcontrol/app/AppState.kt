@@ -38,6 +38,8 @@ data class AppUiState(
     val diagBuffer: Boolean = true,
     /** 最近一次检测到的前台应用包名（无障碍服务可用时）。 */
     val foregroundPackage: String? = null,
+    /** 设置页填写的可选 GitHub Token（仅本机保存，用于更新检查请求）。 */
+    val githubToken: String = "",
 )
 
 object AppState {
@@ -78,6 +80,7 @@ object AppState {
             diagFlatKeep = store.loadDiagFlatKeep(),
             diagBuffer = store.loadDiagBuffer(),
             foregroundPackage = ui.foregroundPackage,
+            githubToken = store.loadGithubToken(),
         )
     }
 
@@ -258,11 +261,40 @@ object AppState {
 
     // ---------------- 更新检查 ----------------
 
+    /** 记录一次更新检查尝试（成功或失败都记录，静默检查据此退避，避免反复请求触发限流）。 */
     fun markUpdateChecked() {
         store.saveLastUpdateCheck(System.currentTimeMillis())
     }
 
     fun lastUpdateCheck(): Long = store.loadLastUpdateCheck()
+
+    /** 记录一次成功的更新检查（200 / 304 均算成功）。 */
+    fun markUpdateSucceeded() {
+        val now = System.currentTimeMillis()
+        store.saveLastUpdateCheck(now)
+        store.saveUpdateLastSuccess(now)
+    }
+
+    /** 上次成功检查时间；老版本仅记录 last_update_check，这里做一次兼容回退。 */
+    fun lastUpdateSuccess(): Long {
+        val saved = store.loadUpdateLastSuccess()
+        return if (saved >= 0L) saved else store.loadLastUpdateCheck()
+    }
+
+    /** 403/429 退避截止时间（0 表示无退避）。 */
+    fun updateRateLimitedUntil(): Long = store.loadUpdateRateLimitUntil()
+
+    /**
+     * 保存或清除 GitHub Token（去空白）。保存后解除 403 退避并清空 ETag，
+     * 让下一次检查以新身份重新请求。
+     */
+    fun setGithubToken(token: String) {
+        val cleaned = token.trim().filterNot { it == '\r' || it == '\n' || it == ' ' || it == '\t' }
+        store.saveGithubToken(cleaned)
+        store.saveUpdateRateLimitUntil(0L)
+        store.saveUpdateEtag("")
+        ui = ui.copy(githubToken = cleaned)
+    }
 
     // ---------------- 诊断选项 ----------------
 
