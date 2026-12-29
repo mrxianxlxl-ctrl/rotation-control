@@ -2,6 +2,7 @@ package com.rotationcontrol.app
 
 import android.content.Context
 import com.rotationcontrol.app.core.RotationMode
+import com.rotationcontrol.app.core.ToggleShortcut
 import com.rotationcontrol.app.data.AppThemeMode
 import com.rotationcontrol.app.data.IconShape
 import com.rotationcontrol.app.data.PrefsStore
@@ -38,8 +39,6 @@ data class AppUiState(
     val diagBuffer: Boolean = true,
     /** 最近一次检测到的前台应用包名（无障碍服务可用时）。 */
     val foregroundPackage: String? = null,
-    /** 设置页填写的可选 GitHub Token（仅本机保存，用于更新检查请求）。 */
-    val githubToken: String = "",
 )
 
 object AppState {
@@ -80,8 +79,9 @@ object AppState {
             diagFlatKeep = store.loadDiagFlatKeep(),
             diagBuffer = store.loadDiagBuffer(),
             foregroundPackage = ui.foregroundPackage,
-            githubToken = store.loadGithubToken(),
         )
+        // 同步桌面长按唯一快捷方式的文案与图标（未运行=开始 / 运行中=暂停）
+        ToggleShortcut.sync(app, ui.running)
     }
 
     // ---------------- 方向控制 ----------------
@@ -99,6 +99,7 @@ object AppState {
                 if (RotationController.canWrite(app)) RotationController.setAuto(app)
             }
             ui = ui.copy(globalMode = mode, running = false)
+            ToggleShortcut.sync(app, false)
             return ApplyResultCode.OK
         }
         val res = RotationController.apply(app, mode)
@@ -109,6 +110,7 @@ object AppState {
         }
         store.saveRunning(true)
         ui = ui.copy(globalMode = mode, running = true)
+        ToggleShortcut.sync(app, true)
         RotationService.start(app)
         return ApplyResultCode.OK
     }
@@ -123,6 +125,7 @@ object AppState {
         if (res == com.rotationcontrol.app.data.ApplyResult.NO_PERMISSION) return ApplyResultCode.NO_PERMISSION
         store.saveRunning(true)
         ui = ui.copy(running = true)
+        ToggleShortcut.sync(app, true)
         RotationService.start(app)
         return ApplyResultCode.OK
     }
@@ -132,6 +135,7 @@ object AppState {
         RotationEngine.manualMode = null
         store.saveRunning(false)
         ui = ui.copy(running = false)
+        ToggleShortcut.sync(app, false)
         RotationService.stop(app)
         if (RotationController.canWrite(app)) RotationController.setAuto(app)
     }
@@ -145,6 +149,7 @@ object AppState {
         store.saveGlobalMode(mode)
         store.saveRunning(true)
         ui = ui.copy(globalMode = mode, running = true)
+        ToggleShortcut.sync(app, true)
     }
 
     /** 诊断页的「测试方向」：直接应用一次，不改变运行状态。 */
@@ -283,18 +288,6 @@ object AppState {
 
     /** 403/429 退避截止时间（0 表示无退避）。 */
     fun updateRateLimitedUntil(): Long = store.loadUpdateRateLimitUntil()
-
-    /**
-     * 保存或清除 GitHub Token（去空白）。保存后解除 403 退避并清空 ETag，
-     * 让下一次检查以新身份重新请求。
-     */
-    fun setGithubToken(token: String) {
-        val cleaned = token.trim().filterNot { it == '\r' || it == '\n' || it == ' ' || it == '\t' }
-        store.saveGithubToken(cleaned)
-        store.saveUpdateRateLimitUntil(0L)
-        store.saveUpdateEtag("")
-        ui = ui.copy(githubToken = cleaned)
-    }
 
     // ---------------- 诊断选项 ----------------
 

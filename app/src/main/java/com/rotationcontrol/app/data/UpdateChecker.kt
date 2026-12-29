@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -25,24 +26,22 @@ data class ReleaseInfo(
 
 /**
  * 更新相关的结构化错误。
- * @param openBrowser 是否建议弹出「在浏览器中打开 Releases 页面」备用入口（403/401/HTTP 异常等）
+ * @param openBrowser 是否建议弹出「在浏览器中打开 Releases 页面」备用入口（403/401/下载失败等）
  */
 class UpdateException(message: String, val openBrowser: Boolean = false) : Exception(message)
 
 /**
- * 基于 GitHub Releases 的更新检查器。
+ * 基于 GitHub Releases 的更新检查器（镜像加速 + 本地缓存 + 频率限制，纯匿名请求）。
  *
- * 数据来源：
- *  - 最新 Release：GET https://api.github.com/repos/<owner>/<repo>/releases/latest
- *  - 安装包：优先取 release assets 中第一个 .apk，其次取 release 页面里的 apk 附件链接
- *
- * 为避免匿名 API 限流（60 次/小时/IP）触发 403：
- *  1. 规范的 User-Agent（RotationControl/<版本> (Android <系统>; <厂商> <型号>)）；
- *  2. ETag + If-None-Match 条件请求：内容未变时返回 304，不消耗 API 配额；
- *  3. 缓存最近一次 Release JSON，304 时直接复用；
- *  4. 收到 403/429 时读取 X-RateLimit-Reset / Retry-After，记录退避截止时间，静默检查在退避期内不再请求；
- *  5. 支持可选 GitHub Token（设置页填写，或 AppConfig.GITHUB_TOKEN 常量兜底），限额提升到 5000 次/小时。
- *  - 注意：Token 只发送给 api.github.com，不会附加到安装包下载请求。
+ * 请求策略：
+ *  1. 通过多个 GitHub 镜像前缀依次尝试访问 API（如 https://gh-proxy.com/https://api.github.com/...），
+ *     镜像均失败时最后直连 https://api.github.com；镜像返回 HTML 错误页等非法内容会自动跳过。
+ *  2. 规范 User-Agent（RotationControl/<版本> (Android <系统>; <厂商> <型号>)），不携带任何鉴权信息。
+ *  3. 本地缓存：保存 Release JSON / ETag / 缓存时间；静默检查在 24 小时缓存期内直接使用缓存，不访问网络。
+ *  4. 同一版本在任意 24 小时窗口内最多发起 2 次网络检查（手动 + 静默合计）；额度用完后手动检查返回缓存，
+ *     无缓存时返回带恢复时间的提示，避免频繁访问与 403。
+ *  5. ETag + If-None-Match 条件请求：内容未变返回 304，直接复用本地缓存。
+ *  6. 收到 403/429 时读取 Retry-After / X-RateLimit-Reset 记录退避截止时间，静默检查在退避期内不再请求。
  */
 object UpdateChecker {
 
@@ -51,6 +50,23 @@ object UpdateChecker {
     private const val READ_TIMEOUT_MS = 20_000
     private const val DEFAULT_BACKOFF_MS = 15 * 60_000L
     private const val MAX_BACKOFF_MS = 24 * 3600_000L
+
+    /** 本地缓存有效期与请求计数窗口：24 小时。 */
+    private const val CACHE_WINDOW_MS = 24 * 3600_000L
+
+    /** 同一版本在一个 24 小时窗口内最多发起的网络检查次数。 */
+    private const val MAX_NETWORK_CHECKS_PER_WINDOW = 2
+
+    private const val MIN_APK_BYTES = 1024L
+
+    private data class HttpResult(
+        val code: Int,
+        val body: String,
+        val etag: String,
+        val rateRemaining: Int?,
+        val rateReset: Long?,
+        val retryAfter: Long?,
+    )
 
     /** 从仓库地址中解析 "owner/repo"，非法则返回 null。 */
     fun parseOwnerRepo(repoUrl: String = AppConfig.GITHUB_REPO_URL): String? {
@@ -61,14 +77,6 @@ object UpdateChecker {
         val parts = path.split('/').filter { it.isNotBlank() }
         if (parts.size < 2) return null
         return "${parts[0]}/${parts[1]}"
-    }
-
-    /** 生效的 GitHub Token：设置页填写的优先，其次 AppConfig.GITHUB_TOKEN 常量，都没有则匿名。 */
-    fun effectiveToken(context: Context): String {
-        val saved = PrefsStore(context).loadGithubToken().trim()
-        val raw = if (saved.isNotEmpty()) saved else AppConfig.GITHUB_TOKEN.trim()
-        // 过滤空白与换行，避免 Header 注入 / 非法请求头
-        return raw.filterNot { it == '\r' || it == '\n' || it == ' ' || it == '\t' }
     }
 
     /** 更新检查使用的规范 User-Agent。 */
@@ -84,128 +92,231 @@ object UpdateChecker {
         return cleaned.ifBlank { "Device" }.take(32)
     }
 
+    /** 生成 API 候选地址：镜像优先（按配置顺序），原始地址最后兜底。 */
+    private fun apiCandidates(apiUrl: String): List<String> {
+        val out = ArrayList<String>()
+        AppConfig.GITHUB_MIRRORS.forEach { prefix ->
+            val p = prefix.trim().trimEnd('/')
+            if (p.isNotEmpty()) out.add("$p/$apiUrl")
+        }
+        out.add(apiUrl)
+        return out.distinct()
+    }
+
+    /** 生成附件下载候选地址：镜像优先，GitHub 原始地址最后兜底。 */
+    private fun downloadCandidates(url: String): List<String> {
+        val out = ArrayList<String>()
+        AppConfig.GITHUB_MIRRORS.forEach { prefix ->
+            val p = prefix.trim().trimEnd('/')
+            if (p.isNotEmpty()) out.add("$p/$url")
+        }
+        out.add(url)
+        return out.distinct()
+    }
+
+    /** 版本变化时重置缓存与请求计数（保证「同一个版本 24 小时内最多 2 次」按版本独立统计）。 */
+    private fun prepareVersionScope(prefs: PrefsStore) {
+        val current = BuildConfig.VERSION_NAME
+        if (prefs.loadUpdateCacheVersion() != current) {
+            prefs.saveUpdateCacheVersion(current)
+            prefs.saveUpdateCacheJson("")
+            prefs.saveUpdateCacheTime(0L)
+            prefs.saveUpdateEtag("")
+            prefs.saveUpdateRequestTimes(emptyList())
+        }
+    }
+
     /**
-     * 请求最新 Release。
-     *  - 200：解析并更新 ETag / 缓存
-     *  - 304：内容未变，复用本地缓存
-     *  - 404：仓库尚无 Release 或仓库不存在，返回 null
-     *  - 401：Token 无效
-     *  - 403/429：写入退避时间并返回带处理建议的友好错误（openBrowser = true）
+     * 检查最新 Release。
+     *
+     * @param manual true = 用户主动点击「检查更新」（24 小时内最多发起 2 次网络请求，额度用完后返回缓存）；
+     *               false = 启动静默检查（24 小时缓存期内直接返回缓存，不访问网络）。
      */
-    suspend fun fetchLatest(context: Context): Result<ReleaseInfo?> = withContext(Dispatchers.IO) {
+    suspend fun fetchLatest(context: Context, manual: Boolean = true): Result<ReleaseInfo?> = withContext(Dispatchers.IO) {
         val repo = parseOwnerRepo()
             ?: return@withContext Result.failure(
                 UpdateException("仓库地址未配置，请先在 AppConfig.kt 中修改 GITHUB_REPO_URL"),
             )
         val prefs = PrefsStore(context)
-        val token = effectiveToken(context)
-        val url = "$API_PREFIX/$repo/releases/latest"
+        val now = System.currentTimeMillis()
+        prepareVersionScope(prefs)
 
-        try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", userAgent())
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-                if (token.isNotEmpty()) setRequestProperty("Authorization", "Bearer $token")
-                val etag = prefs.loadUpdateEtag()
-                if (etag.isNotEmpty()) setRequestProperty("If-None-Match", etag)
+        val cachedJson = prefs.loadUpdateCacheJson()
+        val cachedInfo = if (cachedJson.isNotBlank()) parseReleaseJson(cachedJson) else null
+        val cacheAge = now - prefs.loadUpdateCacheTime()
+        val cacheFresh = cachedInfo != null && cacheAge in 0 until CACHE_WINDOW_MS
+
+        // 静默检查：24 小时内已有缓存则直接使用，不消耗请求次数
+        if (!manual && cacheFresh) {
+            return@withContext Result.success(cachedInfo)
+        }
+
+        // 同一版本在任意连续 24 小时内最多 2 次网络检查（滚动窗口，按请求时间戳精确统计）
+        val recentRequests = prefs.loadUpdateRequestTimes()
+            .filter { it in (now - CACHE_WINDOW_MS + 1)..now }
+            .sorted()
+        if (recentRequests.size >= MAX_NETWORK_CHECKS_PER_WINDOW) {
+            return@withContext if (cachedInfo != null) {
+                Result.success(cachedInfo)
+            } else {
+                // 最早一次请求满 24 小时后释放一个名额
+                val resetAt = recentRequests.first() + CACHE_WINDOW_MS
+                val minutes = ((resetAt - now + 59_999L) / 60_000L).coerceAtLeast(1L)
+                Result.failure(
+                    UpdateException(
+                        "24 小时内已完成 2 次更新检查，请约 $minutes 分钟后再试。\n\n也可直接用浏览器打开 Releases 页面下载。",
+                        openBrowser = true,
+                    ),
+                )
             }
-            try {
-                val code = conn.responseCode
-                val etag = conn.getHeaderField("ETag")?.trim().orEmpty()
-                val rateRemaining = conn.getHeaderField("X-RateLimit-Remaining")?.trim()?.toIntOrNull()
-                val rateReset = conn.getHeaderField("X-RateLimit-Reset")?.trim()?.toLongOrNull()
-                val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+        }
+        // 先占用一次请求额度（无论成功失败都计入，避免失败后无限重试）
+        prefs.saveUpdateRequestTimes(recentRequests + now)
 
-                val body = when {
-                    code == 304 -> ""
-                    code in 200..299 -> conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    else -> conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        val apiUrl = "$API_PREFIX/$repo/releases/latest"
+        val etag = if (cachedInfo != null) prefs.loadUpdateEtag() else ""
+        var lastError: UpdateException? = null
+        var sawNotFound = false
+        var hasOtherError = false
+        var rateLimitUntil = 0L
+
+        for (candidate in apiCandidates(apiUrl)) {
+            val r = try {
+                request(candidate, etag)
+            } catch (_: Throwable) {
+                hasOtherError = true
+                lastError = UpdateException("网络连接失败，请检查网络后重试。", openBrowser = true)
+                continue
+            }
+
+            when (r.code) {
+                200 -> {
+                    val info = parseReleaseJson(r.body)
+                    if (info == null) {
+                        // 镜像可能返回 HTML 拦截页/错误页，继续尝试下一个候选地址
+                        hasOtherError = true
+                        lastError = UpdateException("解析更新信息失败：返回内容格式异常，请稍后重试。", openBrowser = true)
+                        continue
+                    }
+                    if (r.etag.isNotEmpty()) prefs.saveUpdateEtag(r.etag)
+                    prefs.saveUpdateCacheJson(r.body)
+                    prefs.saveUpdateCacheTime(now)
+                    prefs.saveUpdateRateLimitUntil(0L)
+                    return@withContext Result.success(info)
                 }
 
-                when (code) {
-                    200 -> {
-                        if (etag.isNotEmpty()) prefs.saveUpdateEtag(etag)
-                        prefs.saveUpdateCacheJson(body)
+                304 -> {
+                    if (cachedInfo != null) {
+                        prefs.saveUpdateCacheTime(now)
                         prefs.saveUpdateRateLimitUntil(0L)
-                        val info = parseReleaseJson(body)
-                        if (info != null) {
-                            Result.success(info)
-                        } else {
-                            Result.failure(UpdateException("解析更新信息失败：返回内容格式异常，请稍后重试"))
-                        }
+                        return@withContext Result.success(cachedInfo)
                     }
+                    // 没有可用缓存：清除失效 ETag，继续尝试其他线路
+                    prefs.saveUpdateEtag("")
+                    hasOtherError = true
+                    lastError = UpdateException("本地更新缓存已失效，请重新点击「检查更新」", openBrowser = true)
+                }
 
-                    304 -> {
-                        val cached = prefs.loadUpdateCacheJson()
-                        val info = if (cached.isNotBlank()) parseReleaseJson(cached) else null
-                        if (info != null) {
-                            prefs.saveUpdateRateLimitUntil(0L)
-                            Result.success(info)
-                        } else {
-                            // 缓存损坏：清除 ETag，下次强制拉取完整内容
-                            prefs.saveUpdateEtag("")
-                            Result.failure(UpdateException("本地更新缓存已失效，请重新点击「检查更新」"))
-                        }
-                    }
+                404 -> {
+                    // 仓库尚无 Release（或镜像路径无效）；若所有线路都 404 且无其他错误，则按无 Release 处理
+                    sawNotFound = true
+                }
 
-                    404 -> {
-                        prefs.saveUpdateRateLimitUntil(0L)
-                        Result.success(null)
-                    }
-
-                    401 -> Result.failure(
-                        UpdateException(
-                            "GitHub Token 无效或已过期（401）。\n\n请到「设置 → GitHub Token（可选）」更新或清除 Token 后重试，也可以直接用浏览器打开 Releases 页面下载。",
-                            openBrowser = true,
-                        ),
+                401 -> {
+                    hasOtherError = true
+                    lastError = UpdateException(
+                        "GitHub API 拒绝访问（401）。\n\n请稍后重试，或直接用浏览器打开 Releases 页面下载。",
+                        openBrowser = true,
                     )
+                }
 
-                    403, 429 -> {
-                        val now = System.currentTimeMillis()
-                        var until = 0L
-                        if (retryAfter != null && retryAfter > 0) {
-                            // 二级限流：Retry-After（秒）
-                            until = now + retryAfter * 1000L
-                        } else if (rateReset != null && rateReset > 0 && (rateRemaining == null || rateRemaining <= 0)) {
-                            // 主限流：X-RateLimit-Reset（UTC 秒级时间戳）
-                            until = rateReset * 1000L
-                        }
-                        val isRateLimit = until > now
-                        if (!isRateLimit) until = now + DEFAULT_BACKOFF_MS
-                        until = minOf(until, now + MAX_BACKOFF_MS)
-                        prefs.saveUpdateRateLimitUntil(until)
-
+                403, 429 -> {
+                    hasOtherError = true
+                    val limitSignal = r.code == 429 || r.retryAfter != null ||
+                        (r.rateRemaining != null && r.rateRemaining <= 0) ||
+                        r.body.contains("rate limit", ignoreCase = true)
+                    if (limitSignal) {
+                        val until = computeRateLimitUntil(r, now)
+                        if (until > rateLimitUntil) rateLimitUntil = until
                         val minutes = ((until - now + 59_999L) / 60_000L).coerceAtLeast(1L)
                         val clock = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(until))
-                        val advice = if (token.isNotEmpty()) {
-                            "当前已配置 GitHub Token，若仍受限请确认 Token 是否有效、是否具备 public_repo（或公开仓库读取）权限，或稍后重试。"
+                        val kind = if (r.rateRemaining == 0 || r.body.contains("rate limit", ignoreCase = true) || r.code == 429) {
+                            "匿名请求超出频率限制"
                         } else {
-                            "解决办法：\n• 在「设置 → GitHub Token（可选）」填写 Token（限额提升至 5000 次/小时，可立即解除限制）\n• 或稍后重试；急用可直接用浏览器打开 Releases 页面下载"
+                            "请求被临时限制"
                         }
-                        val headline = if (isRateLimit) {
-                            "GitHub API 访问受限（$code）：请求过于频繁或触发限额，预计 $clock 恢复（约 $minutes 分钟后）。"
-                        } else {
-                            "GitHub API 访问受限（$code）：当前网络出口被临时限制（共享 IP 的匿名请求过多时容易触发）。"
-                        }
-                        Result.failure(UpdateException("$headline\n\n$advice", openBrowser = true))
+                        lastError = UpdateException(
+                            "GitHub API 访问受限（${r.code}）：$kind，预计 $clock 恢复（约 $minutes 分钟后）。\n\n" +
+                                "请稍后重试，或直接用浏览器打开 Releases 页面下载。",
+                            openBrowser = true,
+                        )
+                    } else {
+                        lastError = UpdateException(
+                            "更新接口暂时不可用（HTTP 403），正在尝试其他线路。\n\n请稍后重试，或直接用浏览器打开 Releases 页面下载。",
+                            openBrowser = true,
+                        )
                     }
-
-                    else -> Result.failure(
-                        UpdateException("检查更新失败（HTTP $code），请稍后重试。", openBrowser = true),
-                    )
                 }
-            } finally {
-                conn.disconnect()
+
+                else -> {
+                    hasOtherError = true
+                    lastError = UpdateException("检查更新失败（HTTP ${r.code}），请稍后重试。", openBrowser = true)
+                }
             }
-        } catch (e: UpdateException) {
-            Result.failure(e)
-        } catch (_: Throwable) {
-            Result.failure(UpdateException("网络连接失败，请检查网络后重试"))
         }
+
+        if (rateLimitUntil > 0L) prefs.saveUpdateRateLimitUntil(rateLimitUntil)
+
+        // 所有线路（镜像 + 直连）都失败：优先用本地缓存兜底
+        if (cachedInfo != null) {
+            return@withContext Result.success(cachedInfo)
+        }
+        if (sawNotFound && !hasOtherError) {
+            return@withContext Result.success(null)
+        }
+        Result.failure(lastError ?: UpdateException("检查更新失败，请稍后重试。", openBrowser = true))
+    }
+
+    /** 发起单次 GET 请求（带 ETag 条件请求头）；异常由调用方捕获。 */
+    private fun request(url: String, etag: String): HttpResult {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", userAgent())
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+            if (etag.isNotEmpty()) setRequestProperty("If-None-Match", etag)
+        }
+        try {
+            val code = conn.responseCode
+            val body = when {
+                code == 304 -> ""
+                code in 200..299 -> conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                else -> conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            }
+            return HttpResult(
+                code = code,
+                body = body,
+                etag = conn.getHeaderField("ETag")?.trim().orEmpty(),
+                rateRemaining = conn.getHeaderField("X-RateLimit-Remaining")?.trim()?.toIntOrNull(),
+                rateReset = conn.getHeaderField("X-RateLimit-Reset")?.trim()?.toLongOrNull(),
+                retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull(),
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun computeRateLimitUntil(r: HttpResult, now: Long): Long {
+        var until = 0L
+        if (r.retryAfter != null && r.retryAfter > 0) {
+            until = now + r.retryAfter * 1000L
+        } else if (r.rateReset != null && r.rateReset > 0 && (r.rateRemaining == null || r.rateRemaining <= 0)) {
+            until = r.rateReset * 1000L
+        }
+        if (until <= now) until = now + DEFAULT_BACKOFF_MS
+        return minOf(until, now + MAX_BACKOFF_MS)
     }
 
     private fun parseReleaseJson(body: String): ReleaseInfo? {
@@ -258,7 +369,7 @@ object UpdateChecker {
 
     /**
      * 下载 APK 到应用缓存目录 updates/rotation-update.apk。
-     * 下载走普通 HTTPS，不附带 GitHub Token。
+     * 依次尝试镜像与 GitHub 原始地址；校验文件为 ZIP/APK 头部后才算成功。
      * @param onProgress 0f..1f 进度；未知大小时为 -1f。
      */
     suspend fun downloadApk(
@@ -266,27 +377,27 @@ object UpdateChecker {
         url: String,
         onProgress: (Float) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
-        try {
-            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val dest = File(dir, "rotation-update.apk")
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val dest = File(dir, "rotation-update.apk")
+        var lastCode = 0
+
+        for (candidate in downloadCandidates(url)) {
             if (dest.exists()) dest.delete()
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = 30_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", userAgent())
-                setRequestProperty("Accept", "application/vnd.android.package-archive,*/*")
-            }
+            var conn: HttpURLConnection? = null
             try {
+                conn = (URL(candidate).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = 30_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", userAgent())
+                    setRequestProperty("Accept", "application/vnd.android.package-archive,*/*")
+                }
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    return@withContext Result.failure(
-                        UpdateException(
-                            "下载更新包失败（HTTP $code）。可稍后重试，或直接用浏览器打开 Releases 页面下载。",
-                            openBrowser = true,
-                        ),
-                    )
+                    lastCode = code
+                    continue
                 }
+                lastCode = 0
                 val total = conn.contentLengthLong
                 conn.inputStream.use { input ->
                     FileOutputStream(dest).use { out ->
@@ -307,20 +418,38 @@ object UpdateChecker {
                         out.flush()
                     }
                 }
-                if (dest.length() < 1024) {
-                    return@withContext Result.failure(
-                        UpdateException("更新包为空，下载失败。请稍后重试或打开 Releases 页面手动下载。", openBrowser = true),
-                    )
+                if (dest.length() >= MIN_APK_BYTES && hasZipHeader(dest)) {
+                    onProgress(1f)
+                    return@withContext Result.success(dest)
                 }
-                onProgress(1f)
-                Result.success(dest)
+                // 镜像返回了 HTML 错误页或空文件：删除后尝试下一个线路
+                dest.delete()
+            } catch (_: Throwable) {
+                dest.delete()
+                lastCode = 0
             } finally {
-                conn.disconnect()
+                conn?.disconnect()
             }
-        } catch (e: UpdateException) {
-            Result.failure(e)
+        }
+
+        val msg = if (lastCode > 0) {
+            "下载更新包失败（HTTP $lastCode）。可稍后重试，或直接用浏览器打开 Releases 页面下载。"
+        } else {
+            "下载更新包失败，请检查网络后重试，或直接用浏览器打开 Releases 页面下载。"
+        }
+        Result.failure(UpdateException(msg, openBrowser = true))
+    }
+
+    private fun hasZipHeader(file: File): Boolean {
+        return try {
+            val head = ByteArray(4)
+            FileInputStream(file).use { input ->
+                if (input.read(head) < 4) return false
+            }
+            head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
+                head[2] == 0x03.toByte() && head[3] == 0x04.toByte()
         } catch (_: Throwable) {
-            Result.failure(UpdateException("下载更新包失败，请检查网络后重试。", openBrowser = true))
+            false
         }
     }
 

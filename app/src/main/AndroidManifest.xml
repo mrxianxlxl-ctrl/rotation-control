@@ -36,6 +36,30 @@
             </intent-filter>
         </activity>
 
+        <!-- 桌面长按唯一快捷方式入口（开始/暂停切换）：无界面，由动态快捷方式发布 -->
+        <activity
+            android:name=".ShortcutActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.RotationControl.Shortcut">
+            <intent-filter>
+                <action android:name="com.rotationcontrol.app.action.SHORTCUT_TOGGLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- 覆盖安装后立即同步桌面单按钮快捷方式（开始 / 暂停） -->
+        <receiver
+            android:name=".ShortcutSyncReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- 按应用方向：通过无障碍事件获知前台应用包名 -->
         <service
             android:name=".service.RotationAccessibilityService"

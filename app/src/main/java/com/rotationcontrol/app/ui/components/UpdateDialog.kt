@@ -37,7 +37,7 @@ sealed interface UpdateDialogState {
     data class Downloading(val info: ReleaseInfo, val progress: Float) : UpdateDialogState
 
     /**
-     * @param showOpenReleases 是否显示「在浏览器中打开 Releases 页面」备用按钮（403 限流 / Token 无效 / 下载失败等）
+     * @param showOpenReleases 是否显示「在浏览器中打开 Releases 页面」备用按钮（403 限流 / 下载失败等）
      */
     data class Error(val message: String, val showOpenReleases: Boolean = false) : UpdateDialogState
 }

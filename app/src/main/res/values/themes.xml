@@ -6,4 +6,13 @@
         <item name="android:navigationBarColor">#F3F0FF</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
+
+    <!-- 桌面快捷方式入口：无界面透明主题，执行动作后立即结束 -->
+    <style name="Theme.RotationControl.Shortcut" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowDisablePreview">true</item>
+    </style>
 </resources>

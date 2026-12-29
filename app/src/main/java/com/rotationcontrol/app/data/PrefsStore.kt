@@ -182,17 +182,31 @@ class PrefsStore(context: Context) {
     fun loadUpdateEtag(): String = prefs.getString(K_UPDATE_ETAG, "") ?: ""
     fun saveUpdateEtag(v: String) = prefs.edit().putString(K_UPDATE_ETAG, v).apply()
 
-    /** 最近一次 Release JSON 原文缓存（304 时直接复用）。 */
+    /** 最近一次 Release JSON 原文缓存（304 / 24 小时缓存期内直接复用）。 */
     fun loadUpdateCacheJson(): String = prefs.getString(K_UPDATE_CACHE_JSON, "") ?: ""
     fun saveUpdateCacheJson(v: String) = prefs.edit().putString(K_UPDATE_CACHE_JSON, v).apply()
+
+    /** 最近一次成功获取/验证 Release 的本地时间（毫秒时间戳，0 表示无缓存）。 */
+    fun loadUpdateCacheTime(): Long = prefs.getLong(K_UPDATE_CACHE_TIME, 0L)
+    fun saveUpdateCacheTime(v: Long) = prefs.edit().putLong(K_UPDATE_CACHE_TIME, v).apply()
+
+    /** 本地缓存对应的应用版本；版本变化时重置缓存与 24 小时请求计数。 */
+    fun loadUpdateCacheVersion(): String = prefs.getString(K_UPDATE_CACHE_VERSION, "") ?: ""
+    fun saveUpdateCacheVersion(v: String) = prefs.edit().putString(K_UPDATE_CACHE_VERSION, v).apply()
+
+    /** 最近 24 小时内的网络检查时间戳（毫秒，逗号分隔；同一版本滚动窗口内最多 2 个）。 */
+    fun loadUpdateRequestTimes(): List<Long> =
+        (prefs.getString(K_UPDATE_REQUEST_TIMES, "") ?: "")
+            .split(',')
+            .mapNotNull { it.trim().toLongOrNull() }
+            .filter { it > 0L }
+
+    fun saveUpdateRequestTimes(times: List<Long>) =
+        prefs.edit().putString(K_UPDATE_REQUEST_TIMES, times.joinToString(",")).apply()
 
     /** 因 403/429 限流进入退避的截止时间（毫秒时间戳，0 表示无）。 */
     fun loadUpdateRateLimitUntil(): Long = prefs.getLong(K_UPDATE_RATE_LIMIT_UNTIL, 0L)
     fun saveUpdateRateLimitUntil(v: Long) = prefs.edit().putLong(K_UPDATE_RATE_LIMIT_UNTIL, v).apply()
-
-    /** 用户可选填的 GitHub Token（仅保存在本机，用于更新检查请求鉴权）。 */
-    fun loadGithubToken(): String = prefs.getString(K_GITHUB_TOKEN, "") ?: ""
-    fun saveGithubToken(v: String) = prefs.edit().putString(K_GITHUB_TOKEN, v).apply()
 
     /** 用于调试：把当前所有规则导出为 JSON 字符串（未使用时可忽略）。 */
     fun dumpRulesJson(): String {
@@ -227,8 +241,10 @@ class PrefsStore(context: Context) {
         private const val K_UPDATE_LAST_SUCCESS = "update_last_success"
         private const val K_UPDATE_ETAG = "update_etag"
         private const val K_UPDATE_CACHE_JSON = "update_cache_json"
+        private const val K_UPDATE_CACHE_TIME = "update_cache_time"
+        private const val K_UPDATE_CACHE_VERSION = "update_cache_version"
+        private const val K_UPDATE_REQUEST_TIMES = "update_request_times"
         private const val K_UPDATE_RATE_LIMIT_UNTIL = "update_rate_limit_until"
-        private const val K_GITHUB_TOKEN = "github_token"
 
         /** 默认主界面工具栏显示的方向。 */
         val DEFAULT_MAIN_BUTTONS: List<RotationMode> = listOf(

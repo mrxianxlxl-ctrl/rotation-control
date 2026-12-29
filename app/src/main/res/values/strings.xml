@@ -3,4 +3,10 @@
     <string name="app_name">旋转控制</string>
     <string name="accessibility_service_label">旋转控制 · 按应用方向</string>
     <string name="accessibility_service_description">用于识别当前前台应用的包名，以便为指定应用单独应用您设置的屏幕方向策略。本服务不会读取或收集任何屏幕内容。</string>
+
+    <!-- 桌面长按快捷方式 -->
+    <string name="shortcut_start_short">开始</string>
+    <string name="shortcut_start_long">开始旋转控制</string>
+    <string name="shortcut_pause_short">暂停</string>
+    <string name="shortcut_pause_long">暂停旋转控制</string>
 </resources>

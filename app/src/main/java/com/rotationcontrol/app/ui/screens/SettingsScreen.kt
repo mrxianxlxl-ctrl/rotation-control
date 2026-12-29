@@ -2,11 +2,6 @@ package com.rotationcontrol.app.ui.screens
 
 import android.content.Intent
 import android.provider.Settings
-import android.widget.Toast
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,12 +9,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,12 +18,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -54,6 +41,8 @@ import com.rotationcontrol.app.ui.theme.LocalPalette
 fun SettingsScreen(
     writeGranted: Boolean,
     accessibilityEnabled: Boolean,
+    updateChecking: Boolean,
+    updateCooldownSeconds: Int,
     onRequestWritePermission: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onCheckUpdate: () -> Unit,
@@ -66,7 +55,6 @@ fun SettingsScreen(
     var showThemePicker by remember { mutableStateOf(false) }
     var showPowerPicker by remember { mutableStateOf(false) }
     var showHeadsetPicker by remember { mutableStateOf(false) }
-    var showTokenDialog by remember { mutableStateOf(false) }
 
     val directionOptions = remember { RotationMode.directions.map { OptionItem(it, it.label) } }
     val headsetOptions = remember {
@@ -190,16 +178,14 @@ fun SettingsScreen(
         SectionHeading("更新")
         SectionCard {
             ChoiceRow(
-                title = "GitHub Token（可选）",
-                value = if (ui.githubToken.isNotEmpty()) "已设置" else "未设置",
-                subtitle = "填写后以登录身份请求更新接口（限额 5000 次/小时），避免匿名 403；仅保存在本机",
-                onClick = { showTokenDialog = true },
-            )
-            RowDivider()
-            ChoiceRow(
                 title = "检查更新",
-                value = "当前 v${BuildConfig.VERSION_NAME}",
-                subtitle = "从 GitHub Releases 获取最新版本",
+                value = when {
+                    updateChecking -> "正在检查…"
+                    updateCooldownSeconds > 0 -> "${updateCooldownSeconds} 秒后可再次检查"
+                    else -> "当前 v${BuildConfig.VERSION_NAME}"
+                },
+                subtitle = "经 GitHub 镜像检查 Releases（24 小时内最多请求 2 次）",
+                enabled = !updateChecking && updateCooldownSeconds <= 0,
                 onClick = onCheckUpdate,
             )
         }
@@ -261,94 +247,4 @@ fun SettingsScreen(
             onDismiss = { showHeadsetPicker = false },
         )
     }
-    if (showTokenDialog) {
-        GithubTokenDialog(
-            current = ui.githubToken,
-            onDismiss = { showTokenDialog = false },
-            onSave = { token ->
-                AppState.setGithubToken(token)
-                showTokenDialog = false
-                Toast.makeText(
-                    context,
-                    if (token.isBlank()) "已清除 GitHub Token" else "已保存 GitHub Token",
-                    Toast.LENGTH_SHORT,
-                ).show()
-            },
-        )
-    }
-}
-
-/** 可选的 GitHub Token 输入弹窗：用于提高 API 限额、彻底避免匿名 403；仅保存在本机。 */
-@Composable
-private fun GithubTokenDialog(
-    current: String,
-    onDismiss: () -> Unit,
-    onSave: (String) -> Unit,
-) {
-    val p = LocalPalette.current
-    var text by remember { mutableStateOf(current) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = p.card,
-        shape = RoundedCornerShape(24.dp),
-        title = {
-            Text("GitHub Token（可选）", color = p.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-        },
-        text = {
-            Column {
-                Text(
-                    text = "匿名访问 GitHub API 每 IP 仅 60 次/小时，容易触发 403；填写 Token 后提升至 5000 次/小时。\n\n生成：GitHub → Settings → Developer settings → Personal access tokens。经典 Token 勾选 public_repo 即可；Fine-grained Token 需包含公开仓库读取权限。\n\nToken 仅保存在本机，只会随 api.github.com 请求发送，不会写入日志或上传。",
-                    color = p.fg.copy(alpha = 0.85f),
-                    fontSize = 12.5.sp,
-                    lineHeight = 19.sp,
-                )
-                Spacer(Modifier.height(14.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(p.field)
-                        .border(1.dp, p.cardBorder, RoundedCornerShape(12.dp))
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                ) {
-                    if (text.isEmpty()) {
-                        Text("粘贴 Token（ghp_… 或 github_pat_…）", color = p.muted, fontSize = 13.sp)
-                    }
-                    BasicTextField(
-                        value = text,
-                        onValueChange = { input -> text = input.filterNot { it.isWhitespace() } },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        textStyle = TextStyle(color = p.fg, fontSize = 14.sp),
-                        cursorBrush = SolidColor(p.base),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (current.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "清除已保存的 Token",
-                        color = p.base,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onSave("") }
-                            .padding(horizontal = 4.dp, vertical = 6.dp),
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(text) }) {
-                Text("保存", color = p.base, fontWeight = FontWeight.SemiBold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = p.muted)
-            }
-        },
-    )
 }

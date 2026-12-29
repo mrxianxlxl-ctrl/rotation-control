@@ -88,9 +88,13 @@ import com.rotationcontrol.app.ui.theme.LocalPalette
 import com.rotationcontrol.app.ui.theme.paletteFor
 import com.rotationcontrol.app.ui.theme.resolveDark
 import androidx.compose.foundation.layout.systemBarsPadding
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class InfoKind { LICENSES, PRIVACY, ABOUT }
+
+/** 点击「检查更新」后的冷却时间：期间按钮禁用，避免连续点击（要求 3~5 秒）。 */
+private const val UPDATE_CLICK_COOLDOWN_MS = 4_000L
 
 /**
  * 应用根界面：顶部标题栏 + 方向图标行 + 页面内容 + 底部五标签（首页 / 外观 / 按应用 / 诊断 / 设置）+ 全局弹窗。
@@ -120,6 +124,26 @@ fun RotationApp(
     var systemAutoOn by remember { mutableStateOf(RotationController.isSystemAutoRotateOn(context)) }
     var ruleDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
     var updateDialog by remember { mutableStateOf<UpdateDialogState?>(null) }
+    var updateInFlight by remember { mutableStateOf(false) }
+    var updateCooldownUntil by remember { mutableStateOf(0L) }
+    var updateClock by remember { mutableStateOf(System.currentTimeMillis()) }
+
+    // 检查更新冷却倒计时：点击后 4 秒内两个入口（设置行 / 三点菜单）均不可点击
+    LaunchedEffect(updateCooldownUntil) {
+        val end = updateCooldownUntil
+        if (end > System.currentTimeMillis()) {
+            while (true) {
+                val now = System.currentTimeMillis()
+                updateClock = now
+                if (now >= end) break
+                delay(200)
+            }
+        }
+    }
+    val updateCooldownSeconds = (((updateCooldownUntil - updateClock) + 999L) / 1000L).coerceAtLeast(0L).toInt()
+    val updateBusy = updateInFlight ||
+        updateDialog is UpdateDialogState.Checking ||
+        updateDialog is UpdateDialogState.Downloading
 
     // 外部入口（通知栏「设置」按钮等）请求切换标签页
     LaunchedEffect(requestedTab) {
@@ -236,28 +260,40 @@ fun RotationApp(
     }
 
     fun runUpdateCheck(manual: Boolean) {
+        if (updateInFlight) return
         val cur = updateDialog
         if (cur is UpdateDialogState.Checking || cur is UpdateDialogState.Downloading) return
-        if (manual) updateDialog = UpdateDialogState.Checking
+        val now = System.currentTimeMillis()
+        if (manual && now < updateCooldownUntil) return
+        if (manual) {
+            updateCooldownUntil = now + UPDATE_CLICK_COOLDOWN_MS
+            updateClock = now
+            updateDialog = UpdateDialogState.Checking
+        }
+        updateInFlight = true
         scope.launch {
-            val result = UpdateChecker.fetchLatest(context)
-            // 成功或失败都记录本次尝试，静默检查据此退避，避免反复请求触发限流
-            AppState.markUpdateChecked()
-            result.onSuccess { info ->
-                AppState.markUpdateSucceeded()
-                if (info != null && UpdateChecker.isNewer(info.version, BuildConfig.VERSION_NAME)) {
-                    updateDialog = UpdateDialogState.Available(info, BuildConfig.VERSION_NAME)
-                } else if (manual) {
-                    updateDialog = UpdateDialogState.UpToDate(BuildConfig.VERSION_NAME)
+            try {
+                val result = UpdateChecker.fetchLatest(context, manual)
+                // 成功或失败都记录本次尝试，静默检查据此退避，避免反复请求触发限流
+                AppState.markUpdateChecked()
+                result.onSuccess { info ->
+                    AppState.markUpdateSucceeded()
+                    if (info != null && UpdateChecker.isNewer(info.version, BuildConfig.VERSION_NAME)) {
+                        updateDialog = UpdateDialogState.Available(info, BuildConfig.VERSION_NAME)
+                    } else if (manual) {
+                        updateDialog = UpdateDialogState.UpToDate(BuildConfig.VERSION_NAME)
+                    }
+                }.onFailure { err ->
+                    if (manual) {
+                        val openBrowser = (err as? UpdateException)?.openBrowser == true
+                        updateDialog = UpdateDialogState.Error(
+                            err.message ?: "检查更新失败",
+                            showOpenReleases = openBrowser,
+                        )
+                    }
                 }
-            }.onFailure { err ->
-                if (manual) {
-                    val openBrowser = (err as? UpdateException)?.openBrowser == true
-                    updateDialog = UpdateDialogState.Error(
-                        err.message ?: "检查更新失败",
-                        showOpenReleases = openBrowser,
-                    )
-                }
+            } finally {
+                updateInFlight = false
             }
         }
     }
@@ -306,22 +342,27 @@ fun RotationApp(
         }
     }
 
-    // 启动时静默检查更新：成功后 12 小时内不重复；失败后至少退避 2 小时；403 限流期内不请求
+    // 启动时静默检查更新：24 小时缓存期内直接用缓存；成功后 12 小时内不重复；失败后至少退避 2 小时；403 限流期内不请求
     LaunchedEffect(Unit) {
         val now = System.currentTimeMillis()
         val dueBySuccess = now - AppState.lastUpdateSuccess() >= AppConfig.UPDATE_CHECK_INTERVAL_HOURS * 3600_000L
         val failedRecently = now - AppState.lastUpdateCheck() < AppConfig.UPDATE_RETRY_INTERVAL_HOURS * 3600_000L
         val rateLimited = now < AppState.updateRateLimitedUntil()
-        if (dueBySuccess && !failedRecently && !rateLimited) {
-            val result = UpdateChecker.fetchLatest(context)
-            AppState.markUpdateChecked()
-            result.onSuccess { info ->
-                AppState.markUpdateSucceeded()
-                if (info != null && UpdateChecker.isNewer(info.version, BuildConfig.VERSION_NAME) && updateDialog == null) {
-                    updateDialog = UpdateDialogState.Available(info, BuildConfig.VERSION_NAME)
+        if (dueBySuccess && !failedRecently && !rateLimited && !updateInFlight) {
+            updateInFlight = true
+            try {
+                val result = UpdateChecker.fetchLatest(context, manual = false)
+                AppState.markUpdateChecked()
+                result.onSuccess { info ->
+                    AppState.markUpdateSucceeded()
+                    if (info != null && UpdateChecker.isNewer(info.version, BuildConfig.VERSION_NAME) && updateDialog == null) {
+                        updateDialog = UpdateDialogState.Available(info, BuildConfig.VERSION_NAME)
+                    }
                 }
+                // 失败静默，不打扰；退避由 markUpdateChecked + updateRateLimitUntil 控制
+            } finally {
+                updateInFlight = false
             }
-            // 失败静默，不打扰；退避由 markUpdateChecked + updateRateLimitUntil 控制
         }
     }
 
@@ -369,6 +410,8 @@ fun RotationApp(
                         4 -> SettingsScreen(
                             writeGranted = writeGranted,
                             accessibilityEnabled = accessibilityEnabled,
+                            updateChecking = updateBusy,
+                            updateCooldownSeconds = updateCooldownSeconds,
                             onRequestWritePermission = {
                                 if (RotationController.canWrite(context)) {
                                     Toast.makeText(context, "已获得修改系统设置权限", Toast.LENGTH_SHORT).show()
@@ -415,7 +458,6 @@ fun RotationApp(
                         "隐私政策" to { infoKind = InfoKind.PRIVACY },
                         "给开发者发邮件" to { sendFeedbackEmail(context) },
                         "分享此应用" to { shareApp(context) },
-                        "检查更新" to { runUpdateCheck(true) },
                     )
                     items.forEach { (label, action) ->
                         DropdownMenuItem(
@@ -426,6 +468,25 @@ fun RotationApp(
                             },
                         )
                     }
+                    val canCheckUpdate = !updateBusy && updateCooldownSeconds <= 0
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = when {
+                                    updateBusy -> "检查更新（进行中…）"
+                                    updateCooldownSeconds > 0 -> "检查更新（${updateCooldownSeconds}s 后可点）"
+                                    else -> "检查更新"
+                                },
+                                color = if (canCheckUpdate) palette.fg else palette.muted,
+                                fontSize = 14.sp,
+                            )
+                        },
+                        enabled = canCheckUpdate,
+                        onClick = {
+                            menuOpen = false
+                            runUpdateCheck(true)
+                        },
+                    )
                 }
             }
         }
@@ -523,8 +584,14 @@ fun RotationApp(
                 onDismiss = { updateDialog = null },
                 onDownload = { info -> startDownload(info) },
                 onRetry = {
-                    updateDialog = null
-                    runUpdateCheck(true)
+                    val now = System.currentTimeMillis()
+                    if (!updateInFlight && now >= updateCooldownUntil) {
+                        updateDialog = null
+                        runUpdateCheck(true)
+                    } else {
+                        val wait = (((updateCooldownUntil - now) + 999L) / 1000L).coerceAtLeast(1L)
+                        Toast.makeText(context, "请稍候 ${wait} 秒后再试", Toast.LENGTH_SHORT).show()
+                    }
                 },
                 onOpenReleases = {
                     updateDialog = null
@@ -721,7 +788,7 @@ private val PRIVACY_TEXT = """
 
 1. 不收集、不上传、不分享任何数据。
 2. 方向策略、按应用规则、外观配色等所有配置仅保存在本机，卸载即清除。
-3. 网络仅用于「检查更新」：访问 GitHub Releases API 获取版本信息并下载安装包，不会发送任何使用数据。若你主动填写 GitHub Token，它只保存在本机，且仅随 GitHub API（api.github.com）请求发送，下载 APK 时不会附带。
+3. 网络仅用于「检查更新」：以匿名方式访问 GitHub Releases API 获取版本信息并下载安装包，不会发送任何设备或使用数据。
 4. 无障碍服务仅用于识别当前前台应用的包名，以便应用你为其设置的方向策略；不会读取屏幕内容、文本或输入。
 5. 修改系统设置权限仅用于更改屏幕方向与自动旋转状态。
 6. 安装未知应用权限仅在下载更新包后拉起系统安装界面时使用。

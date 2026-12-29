@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -173,13 +174,15 @@ fun SettingRow(
     subtitle: String? = null,
     onClick: (() -> Unit)? = null,
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 13.dp),
+    enabled: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val p = LocalPalette.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .alpha(if (enabled) 1f else 0.42f)
+            .then(if (onClick != null && enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -243,12 +246,19 @@ fun ToggleRow(title: String, subtitle: String? = null, checked: Boolean, onCheck
 
 /** 右侧为「当前值 + 箭头」的选择行。 */
 @Composable
-fun ChoiceRow(title: String, value: String, onClick: () -> Unit, subtitle: String? = null) {
+fun ChoiceRow(
+    title: String,
+    value: String,
+    onClick: () -> Unit,
+    subtitle: String? = null,
+    enabled: Boolean = true,
+) {
     val p = LocalPalette.current
     SettingRow(
         title = title,
         subtitle = subtitle,
         onClick = onClick,
+        enabled = enabled,
         trailing = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(text = value, color = p.muted, fontSize = 14.sp)

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <!-- 圆形底色（与应用基色一致） -->
+    <path
+        android:fillColor="#6C5CE7"
+        android:pathData="M2,24a22,22 0 1,0 44,0a22,22 0 1,0 -44,0z" />
+    <!-- 播放三角：开始 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M18.5,14.8 L34.5,24 L18.5,33.2 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2" />
+</vector>
